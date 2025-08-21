@@ -1,0 +1,101 @@
+import modal
+import torch
+from diffusers import AutoencoderKLTemporalDecoder
+from PIL import Image
+import requests
+import tempfile
+import os
+from moviepy.editor import VideoFileClip, ImageSequenceClip
+from torchvision.transforms import ToTensor
+from realesrgan import RealESRGANer
+
+# A Modal app object
+app = modal.App("video-factory")
+
+# Container setup with all required libraries
+factory_image = (
+    modal.Image.debian_slim(python_version="3.11")
+    .pip_install(
+        "torch",
+        "transformers",
+        "diffusers",
+        "accelerate",
+        "Pillow",
+        "requests",
+        "moviepy",
+        "torchvision",
+        "scikit-image",
+        "opencv-python",
+        "realesrgan",
+    )
+)
+
+# GPU configuration
+GPU_CONFIG = modal.gpu.L4()
+
+@app.cls(
+    image=factory_image,
+    gpu=GPU_CONFIG,
+    container_idle_timeout=600,
+)
+class VideoProcessor:
+    def __enter__(self):
+        # Load the video generation model
+        self.skyreels_pipe = AutoencoderKLTemporalDecoder.from_pretrained(
+            "skywork/SkyReels-V2-I2V-14B-540P",
+            torch_dtype=torch.float16,
+            subfolder="vae",
+        )
+        self.skyreels_pipe.enable_model_cpu_offload()
+
+        # Load the upscaling model
+        self.upscaler = RealESRGANer(
+            model_path="realesrgan/weights/RealESRGAN_x2plus.pth",
+            model_name="RealESRGAN_x2plus",
+            use_gpu=True,
+            gpu_id=0,
+        )
+
+    @modal.method()
+    def process_video(self, image_url: str, prompt: str):
+        try:
+            # Generate the video
+            video_frames = self.skyreels_pipe(
+                prompt=prompt,
+                height=960,
+                width=540,
+                num_frames=120,
+            ).videos
+
+            # Upscale each frame
+            upscaled_frames = []
+            for frame in video_frames:
+                output, _ = self.upscaler.enhance(frame)
+                upscaled_frames.append(output)
+
+            # Save the final video
+            with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tmp_file:
+                clip = ImageSequenceClip(upscaled_frames, fps=24)
+                clip.write_videofile(tmp_file.name, codec="libx264", audio=False)
+                video_path = tmp_file.name
+
+            # This is a placeholder for uploading your video to a real storage service
+            public_url = f"https://your-storage.com/{os.path.basename(video_path)}"
+
+            return {"video_url": public_url, "status": "success"}
+
+        except Exception as e:
+            return {"error": str(e), "status": "failed"}
+
+@app.function(image=factory_image, gpu=GPU_CONFIG)
+@modal.web_endpoint(method="POST")
+def create_video_api(items: dict):
+    # This is the function n8n will call
+    results = []
+    for item in items.get("items", []):
+        result = app.video_processor.remote(
+            image_url=item.get("image_url"),
+            prompt=item.get("prompt")
+        )
+        results.append(result)
+    return results
